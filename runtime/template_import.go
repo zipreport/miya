@@ -190,21 +190,24 @@ func (is *ImportSystem) extractNamespaceContent(node parser.Node, namespace *Tem
 		}
 		nodes = resolved.Children
 	}
+	namespace.Context.SetVariable(templateFrameVar, namespace.Context)
+	assigned := make(map[string]bool)
 	if ext != nil {
-		// Only the child's own top-level code runs; the parent's does not.
-		// Jinja2 runs the parent, so a parent that fails to load fails
-		// the import.
-		parents, err := is.loadParents(ext, namespace.Context, evaluator)
+		// Run the child's earlier statements before looking up the parent.
+		// They may fail or set the variable naming a dynamic parent.
+		before, after := topLevelCode(flat)
+		if err := is.runModuleNodes(before, namespace, evaluator, assigned); err != nil {
+			return err
+		}
+		parents, err := is.loadParents(namespace.TemplateName, ext, namespace.Context, evaluator)
 		if err != nil {
 			return err
 		}
-		nodes = topLevelCode(flat)
+		nodes = after
 		if shared := sharedRequiredBlocks(append([]*parser.TemplateNode{flat}, parents...)); len(shared) > 0 {
 			clearRequired(nodes, shared)
 		}
 	}
-	namespace.Context.SetVariable(templateFrameVar, namespace.Context)
-	assigned := make(map[string]bool)
 	if err := is.runModuleNodes(nodes, namespace, evaluator, assigned); err != nil {
 		return err
 	}
@@ -221,17 +224,13 @@ func (is *ImportSystem) extractNamespaceContent(node parser.Node, namespace *Tem
 
 // loadParents loads and returns each template up the {% extends %} chain
 // from ext, evaluating a parent named by an expression or chosen by an {% if %} with ctx.
-func (is *ImportSystem) loadParents(ext *parser.ExtendsNode, ctx Context, eval Evaluator) ([]*parser.TemplateNode, error) {
+func (is *ImportSystem) loadParents(child string, ext *parser.ExtendsNode, ctx Context, eval Evaluator) ([]*parser.TemplateNode, error) {
 	var parents []*parser.TemplateNode
-	seen := make(map[string]bool)
+	seen := map[string]bool{child: true}
 	for ext != nil {
-		v, err := eval.EvalNode(ext.Template, ctx)
+		name, err := resolveParentName(ext, ctx, eval)
 		if err != nil {
-			return nil, fmt.Errorf("failed to evaluate dynamic template name: %w", err)
-		}
-		name, ok := v.(string)
-		if !ok {
-			return nil, fmt.Errorf("dynamic template name must be a string, got %T", v)
+			return nil, err
 		}
 		if seen[name] {
 			return nil, fmt.Errorf("circular inheritance detected: %s", name)

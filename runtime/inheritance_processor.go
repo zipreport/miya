@@ -3,7 +3,6 @@ package runtime
 import (
 	"errors"
 	"fmt"
-	"strings"
 	"sync"
 
 	"github.com/zipreport/miya/parser"
@@ -203,7 +202,8 @@ func (p *InheritanceProcessor) buildInheritanceHierarchy(template TemplateInterf
 		if hasConditionalExtends(ast) {
 			return nil, errNeedsContext
 		}
-		if _, _, err := parentExtends(ast, nil, nil); err != nil {
+		_, ext, err := parentExtends(ast, nil, nil)
+		if err != nil {
 			return nil, err
 		}
 		hierarchy.Templates = append(hierarchy.Templates, ast)
@@ -219,12 +219,12 @@ func (p *InheritanceProcessor) buildInheritanceHierarchy(template TemplateInterf
 		}
 
 		// Find parent template
-		parentName := p.findExtendsTemplate(ast)
-		if parentName == "" {
+		if ext == nil {
 			hierarchy.RootTemplate = ast
 			break
 		}
-		if parentName == "<<DYNAMIC>>" {
+		parentName, ok := literalParentName(ext)
+		if !ok {
 			return nil, fmt.Errorf("parent template %s: {%% extends %%} must name its parent with a string literal", current.Name())
 		}
 
@@ -242,26 +242,15 @@ func (p *InheritanceProcessor) buildInheritanceHierarchy(template TemplateInterf
 	return hierarchy, nil
 }
 
-// findExtendsTemplate finds the template name from {% extends %} directive
-func (p *InheritanceProcessor) findExtendsTemplate(node parser.Node) string {
-	switch n := node.(type) {
-	case *parser.TemplateNode:
-		for _, child := range n.Children {
-			if result := p.findExtendsTemplate(child); result != "" {
-				return result
-			}
-		}
-	case *parser.ExtendsNode:
-		if literal, ok := n.Template.(*parser.LiteralNode); ok {
-			if name, ok := literal.Value.(string); ok {
-				return strings.Trim(name, "\"'")
-			}
-		}
-		// For dynamic inheritance, we can't resolve at parse time
-		// Return a special marker to indicate dynamic inheritance
-		return "<<DYNAMIC>>"
+// The parser already removed the literal's delimiters. Any remaining quotes
+// belong to the template name.
+func literalParentName(ext *parser.ExtendsNode) (string, bool) {
+	literal, ok := ext.Template.(*parser.LiteralNode)
+	if !ok {
+		return "", false
 	}
-	return ""
+	name, ok := literal.Value.(string)
+	return name, ok
 }
 
 // hasDynamicInheritance checks if template uses dynamic inheritance ({% extends variable %})
@@ -306,7 +295,7 @@ func (p *InheritanceProcessor) buildInheritanceHierarchyWithContext(template Tem
 
 		// The {% extends %} the render runs, with a conditional one's taken
 		// branch moved to the top level
-		ast, _, err := parentExtends(current.AST(), context, eval)
+		ast, ext, err := parentExtends(current.AST(), context, eval)
 		if err != nil {
 			return nil, err
 		}
@@ -323,13 +312,13 @@ func (p *InheritanceProcessor) buildInheritanceHierarchyWithContext(template Tem
 		}
 
 		// Find parent template - use context for dynamic resolution
-		parentName, err := p.findExtendsTemplateWithContext(ast, context, eval)
-		if err != nil {
-			return nil, fmt.Errorf("failed to resolve parent template: %w", err)
-		}
-		if parentName == "" {
+		if ext == nil {
 			hierarchy.RootTemplate = ast
 			break
+		}
+		parentName, err := resolveParentName(ext, context, eval)
+		if err != nil {
+			return nil, fmt.Errorf("failed to resolve parent template: %w", err)
 		}
 
 		// Load parent template
@@ -346,35 +335,20 @@ func (p *InheritanceProcessor) buildInheritanceHierarchyWithContext(template Tem
 	return hierarchy, nil
 }
 
-// findExtendsTemplateWithContext finds template name with context evaluation for dynamic inheritance
-func (p *InheritanceProcessor) findExtendsTemplateWithContext(node parser.Node, context Context, eval Evaluator) (string, error) {
-	switch n := node.(type) {
-	case *parser.TemplateNode:
-		for _, child := range n.Children {
-			if result, err := p.findExtendsTemplateWithContext(child, context, eval); result != "" || err != nil {
-				return result, err
-			}
-		}
-	case *parser.ExtendsNode:
-		if literal, ok := n.Template.(*parser.LiteralNode); ok {
-			if name, ok := literal.Value.(string); ok {
-				// Static template name
-				return strings.Trim(name, "\"'"), nil
-			}
-		}
-		// Dynamic template name - evaluate expression
-		templateName, err := eval.EvalNode(n.Template, context)
-		if err != nil {
-			return "", fmt.Errorf("failed to evaluate dynamic template name: %w", err)
-		}
-
-		// Convert result to string
-		if str, ok := templateName.(string); ok {
-			return str, nil
-		}
-		return "", fmt.Errorf("dynamic template name must be a string, got %T", templateName)
+// resolveParentName resolves the selected extends node for both render and import.
+func resolveParentName(ext *parser.ExtendsNode, ctx Context, eval Evaluator) (string, error) {
+	if name, ok := literalParentName(ext); ok {
+		return name, nil
 	}
-	return "", nil
+	value, err := eval.EvalNode(ext.Template, ctx)
+	if err != nil {
+		return "", fmt.Errorf("failed to evaluate dynamic template name: %w", err)
+	}
+	name, ok := value.(string)
+	if !ok {
+		return "", fmt.Errorf("dynamic template name must be a string, got %T", value)
+	}
+	return name, nil
 }
 
 // extractBlocks extracts all block definitions from a template
@@ -413,7 +387,9 @@ func (p *InheritanceProcessor) buildFinalTemplate(hierarchy *InheritanceHierarch
 	// as Jinja2 does: child first, root last
 	var hoisted []parser.Node
 	for _, tmpl := range hierarchy.Templates[:len(hierarchy.Templates)-1] {
-		hoisted = append(hoisted, topLevelCode(tmpl)...)
+		before, after := topLevelCode(tmpl)
+		hoisted = append(hoisted, before...)
+		hoisted = append(hoisted, after...)
 	}
 	if len(hoisted) > 0 {
 		// Blocks kept in hoisted code (inside for, with, ...) render the
@@ -540,18 +516,17 @@ func sharedRequiredBlocks(templates []*parser.TemplateNode) map[string]bool {
 // topLevelCode returns what an extending template runs outside its blocks:
 // copies of the nodes before {% extends %}, and the statements after it as
 // afterExtends keeps them.
-func topLevelCode(tmpl *parser.TemplateNode) []parser.Node {
+func topLevelCode(tmpl *parser.TemplateNode) (before, after []parser.Node) {
 	for i, child := range tmpl.Children {
 		if _, ok := child.(*parser.ExtendsNode); !ok {
 			continue
 		}
-		var code []parser.Node
 		for _, n := range tmpl.Children[:i] {
-			code = append(code, parser.CloneStatement(n))
+			before = append(before, parser.CloneStatement(n))
 		}
-		return append(code, afterExtends(tmpl.Children[i+1:], true)...)
+		return before, afterExtends(tmpl.Children[i+1:], true)
 	}
-	return nil
+	return nil, nil
 }
 
 // afterExtends copies the statements that follow {% extends %} the way Jinja2

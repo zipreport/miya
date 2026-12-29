@@ -10,6 +10,52 @@ import (
 	"github.com/zipreport/miya/runtime"
 )
 
+func TestIssue27ParentResolution(t *testing.T) {
+	sl := loader.NewStringLoader(loader.NewDirectTemplateParser())
+	for name, src := range map[string]string{
+		"base":   `unquoted`,
+		"quoted": `{% extends '"base"' %}`,
+		"a":      `{% extends "b" %}`,
+		"b":      `{% extends "a" %}`,
+		"before": `{% set v = 1/0 %}{% extends "nope" %}`,
+		"after":  `{% extends "nope" %}{% set v = 1/0 %}`,
+		"vars":   `{% set parent = "base" %}{% set v = "A" %}{% extends parent %}{% set v = v ~ "B" %}`,
+	} {
+		sl.AddTemplate(name, src)
+	}
+	env := miya.NewEnvironment(miya.WithLoader(sl))
+	for _, tt := range []struct{ name, src, missing, message string }{
+		{"quoted_render", `{% extends '"base"' %}`, `"base"`, ""},
+		{"quoted_conditional", `{% if true %}{% extends '"base"' %}{% endif %}`, `"base"`, ""},
+		{"quoted_import", `{% import "quoted" as m %}`, `"base"`, ""},
+		{"cycle_render", `{% extends "a" %}`, "", "circular inheritance detected: a"},
+		{"cycle_import", `{% import "a" as m %}`, "", "circular inheritance detected: a"},
+		{"error_before_extends", `{% import "before" as m %}`, "", "division by zero"},
+		{"error_after_extends", `{% from "after" import v %}`, "nope", ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := env.RenderString(tt.src, miya.NewContext())
+			if err == nil {
+				t.Fatalf("expected an error, got %q", got)
+			}
+			if tt.missing != "" {
+				var nf *runtime.TemplateNotFoundError
+				if !errors.As(err, &nf) || nf.Name != tt.missing {
+					t.Errorf("expected missing template %q, got %v", tt.missing, err)
+				}
+			} else if !strings.Contains(err.Error(), tt.message) {
+				t.Errorf("expected %q, got %v", tt.message, err)
+			}
+		})
+	}
+	t.Run("assignments_across_extends", func(t *testing.T) {
+		got, err := env.RenderString(`{% from "vars" import v %}{{ v }}`, miya.NewContext())
+		if err != nil || got != "AB" {
+			t.Fatalf("got %q, %v, want AB", got, err)
+		}
+	})
+}
+
 // Issue #12: importing a template whose {% extends %} parent is missing or
 // broken fails, as in Jinja2.
 func TestIssue12ImportMissingParent(t *testing.T) {
