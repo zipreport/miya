@@ -2,6 +2,10 @@ package runtime
 
 import (
 	"errors"
+	"fmt"
+	"io/fs"
+	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/zipreport/miya/parser"
@@ -52,6 +56,26 @@ func TestIncludeCustomLoaderNotFound(t *testing.T) {
 			t.Fatalf("got %v, %v; want P, nil", got, err)
 		}
 	})
+	for _, tc := range []struct {
+		name   string
+		cause  error
+		ignore bool
+	}{
+		{"permission_ignored", fs.ErrPermission, true},
+		{"permission_required", fs.ErrPermission, false},
+		{"io_ignored", syscall.EIO, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			l := &ownErrLoader{special: map[string]error{
+				"secret.html": fmt.Errorf("open secret.html: %w", tc.cause),
+			}}
+			ctx := &simpleContext{variables: map[string]interface{}{}}
+			_, err := newEval(l).EvalIncludeNode(include("secret.html", tc.ignore), ctx)
+			if !errors.Is(err, tc.cause) || strings.Contains(err.Error(), "not found") {
+				t.Fatalf("got %v; want %v, not a missing template", err, tc.cause)
+			}
+		})
+	}
 	t.Run("other_name", func(t *testing.T) {
 		l := &ownErrLoader{special: map[string]error{"c": &TemplateNotFoundError{Name: "parent", Err: errors.New("x")}}}
 		if _, err := newEval(l).EvalIncludeNode(include("c", true), &simpleContext{variables: map[string]interface{}{}}); err == nil {

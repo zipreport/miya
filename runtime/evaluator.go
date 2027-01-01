@@ -12,6 +12,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/zipreport/miya/loader"
 	"github.com/zipreport/miya/parser"
 )
 
@@ -1494,15 +1495,18 @@ func (e *DefaultEvaluator) EvalIncludeNode(node *parser.IncludeNode, ctx Context
 
 // notFound reports whether err means that template name itself does not
 // exist. A TemplateNotFoundError for another name (a missing parent of an
-// included template) is a real error, as in Jinja2. A custom TemplateLoader
-// that does not use TemplateNotFoundError keeps the old rule: it is "not
-// found" when the loader says the template does not exist.
+// included template) is a real error, as in Jinja2. A custom loader may
+// report false from TemplateExists when it cannot read the template, so
+// check for read errors before falling back to that method.
 func (e *DefaultEvaluator) notFound(err error, name string) bool {
 	var nf *TemplateNotFoundError
 	if errors.As(err, &nf) {
 		return nf.Name == name
 	}
 	if _, builtin := e.importSystem.loader.(*SimpleTemplateLoader); builtin {
+		return false
+	}
+	if loader.IsReadError(err) {
 		return false
 	}
 	return !e.importSystem.loader.TemplateExists(name)
